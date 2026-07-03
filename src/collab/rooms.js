@@ -1,0 +1,307 @@
+import * as Y from "yjs";
+import * as syncProtocol from "y-protocols/sync.js";
+import * as encoding from "lib0/encoding.js";
+import * as decoding from "lib0/decoding.js";
+import WebSocket from "ws";
+import {
+  applyAwarenessUpdate,
+  Awareness,
+  encodeAwarenessUpdate,
+} from "y-protocols/awareness.js";
+
+const MSG_SYNC = 0;
+const MSG_AWARENESS = 1;
+
+function writeSyncStep1(ydoc) {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, MSG_SYNC);
+  syncProtocol.writeSyncStep1(encoder, ydoc);
+  return encoding.toUint8Array(encoder);
+}
+
+// helper function to mark the unit8array payload as a document update so that frontend can distinguish between doc update and awareness update
+function markThePayloadAsDocUpdate(update) {
+  // first create an encoder
+  const encoder = encoding.createEncoder();
+
+  // currently encoder is empty
+  // write a MSG_SYNC flag (0)
+  // it tells the browser that this is a Yjs update message (0 for update, 1 for awareness)
+  encoding.writeVarUint(encoder, MSG_SYNC);
+
+  // now we put the document update into the encoder
+  // we don't know how to put it but syncProtocol knows how to do it
+  // so we let it do the writing
+  syncProtocol.writeUpdate(encoder, update);
+
+  // after everything is written, we convert the encoder to a Uint8Array and return it
+  return encoding.toUint8Array(encoder);
+}
+
+function writeAwarenessUpdate(awareness, clientIds) {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, MSG_AWARENESS);
+  encoding.writeVarUint8Array(
+    encoder,
+    encodeAwarenessUpdate(awareness, clientIds),
+  );
+  return encoding.toUint8Array(encoder);
+}
+
+function mergeBuffer(message) {
+  if (message instanceof Uint8Array) return message;
+  if (ArrayBuffer.isView(message)) {
+    return new Uint8Array(
+      message.buffer,
+      message.byteOffset,
+      message.byteLength,
+    );
+  }
+  // if (message instanceof ArrayBuffer) return new Uint8Array(message);
+  return new Uint8Array(message);
+}
+
+function canEdit(role) {
+  return role === "owner" || role === "editor";
+}
+
+export class Room {
+  constructor(
+    name,
+    {
+      docId,
+      persistence,
+      broker = null,
+      idleMs = 300000,
+      maxPayloadBytes = 1048576,
+    } = {},
+  ) {
+    this.name = name;
+    this.docId = docId;
+    this.persistence = persistence;
+    this.broker = broker;
+    this.idleMs = idleMs;
+    this.maxPayloadBytes = maxPayloadBytes;
+    this.ydoc = new Y.Doc();
+    this.awareness = new Awareness(this.ydoc);
+    this.sockets = new Set();
+    this.destroyed = false;
+    this.idleTimer = null;
+    this.remoteUnsubscribe = null;
+
+    // set an event listener that fires whenever the ydoc is updated
+    this.ydoc.on("update", (update, origin) => {
+      if (this.destroyed) return;
+
+      // if update is coming from persistence or redis, we don't need to save it again or broadcast it
+      // very critical point: if we don't check for origin, then we will have an infinite loop of updates being sent back and forth between servers
+      if (origin === "persistence" || origin === "redis") return;
+
+      if (this.persistence) {
+        this.persistence.scheduleSave(
+          this.docId,
+          this.ydoc,
+          origin?.user?.id || null,
+        );
+      }
+
+      if (this.broker) {
+        void this.broker.publish(this.name, update, {
+          docId: this.docId,
+          source: origin?.user?.id || null,
+        });
+      }
+
+      // we add flags and update it so that frontend can distinguish either it doc update or awareness update
+      // if we send "update" directly to frontend, then frontend will not know whether it is doc update or awareness update
+      const payload = markThePayloadAsDocUpdate(update);
+
+      for (const socket of this.sockets) {
+        if (socket === origin) continue;
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(payload);
+        }
+      }
+    });
+
+    this.awareness.on("update", ({ added, updated, removed }, origin) => {
+      if (this.destroyed) return;
+      const changed = [...added, ...updated, ...removed];
+      if (changed.length === 0) return;
+
+      const payload = writeAwarenessUpdate(this.awareness, changed);
+      for (const socket of this.sockets) {
+        if (socket === origin) continue;
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(payload);
+        }
+      }
+    });
+  }
+
+  async initialize() {
+    if (this.persistence) {
+      await this.persistence.load(this.docId, this.ydoc);
+    }
+
+    if (this.broker) {
+      this.remoteUnsubscribe = await this.broker.subscribe(
+        this.name,
+        // handler method, which decides what to do when a message is received
+        // the message is a Yjs update, coming from another socket server (another user editing the same document)
+        (payload) => {
+          // if there is no payload, then ignore it
+          if (!payload) return;
+          // if the payload is not a Yjs update, ignore it
+          if (payload.type !== "y-update") return;
+          // if the payload is not for this room, then ignore it
+          if (payload.roomName !== this.name) return;
+
+          try {
+            const update = new Uint8Array(
+              Buffer.from(payload.update, "base64"),
+            );
+            Y.applyUpdate(this.ydoc, update, "redis");
+          } catch (error) {
+            console.error(
+              `failed to apply redis update for ${this.name}:`,
+              error,
+            );
+          }
+        },
+      );
+    }
+  }
+
+  async addSocket(socket) {
+    this.sockets.add(socket);
+    await this.initialize();
+
+    socket.binaryType = "arraybuffer";
+    socket.send(writeSyncStep1(this.ydoc));
+
+    const currentClients = Array.from(this.awareness.getStates().keys());
+    if (currentClients.length > 0) {
+      socket.send(writeAwarenessUpdate(this.awareness, currentClients));
+    }
+
+    socket.on("message", (msg) => this.handleMessage(socket, msg));
+    socket.on("close", () => this.removeSocket(socket));
+    socket.on("error", () => this.removeSocket(socket));
+  }
+
+  handleMessage(socket, msg) {
+    if (this.destroyed) return;
+
+    const buffer = mergeBuffer(msg);
+    if (buffer.byteLength > this.maxPayloadBytes) {
+      socket.close(1009, "Payload too large");
+      return;
+    }
+
+    const decoder = decoding.createDecoder(buffer);
+    const encoder = encoding.createEncoder();
+    const messageType = decoding.readVarUint(decoder);
+
+    // if the message is a document update
+    if (messageType === MSG_SYNC) {
+      if (!canEdit(socket.role)) {
+        socket.close(1008, "Read-only users cannot edit");
+        return;
+      }
+
+      encoding.writeVarUint(encoder, MSG_SYNC);
+
+      // this is the heart of the operation
+      // it reads the update from the decoder, applies it to the ydoc, and writes the response to the encoder
+      // when it updates the doc, it will trigger the ydoc.on("update") event
+      // which will broadcast the update to all other sockets and also save it to persistence and broker
+      syncProtocol.readSyncMessage(decoder, encoder, this.ydoc, socket);
+      const replyToFrontend = encoding.toUint8Array(encoder);
+      if (replyToFrontend.length > 1 && socket.readyState === WebSocket.OPEN) {
+        socket.send(replyToFrontend);
+      }
+      return;
+    }
+
+    // if the message is an awareness update
+    if (messageType === MSG_AWARENESS) {
+      const update = decoding.readVarUint8Array(decoder);
+      applyAwarenessUpdate(this.awareness, update, socket);
+      return;
+    }
+
+    // if the message type is neither doc update nor awareness update then close the socket with an error code and message
+    socket.close(1003, "Unsupported message type");
+  }
+
+  removeSocket(socket) {
+    this.sockets.delete(socket);
+    if (this.sockets.size === 0) {
+      this.scheduleDestroy();
+    }
+  }
+
+  scheduleDestroy() {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      void this.destroy();
+    }, this.idleMs);
+  }
+
+  async destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+
+    if (this.remoteUnsubscribe) {
+      await this.remoteUnsubscribe();
+      this.remoteUnsubscribe = null;
+    }
+
+    if (this.persistence) {
+      this.persistence.clear(this.docId);
+      await this.persistence.flush(this.docId, this.ydoc);
+    }
+
+    this.awareness.destroy();
+    this.ydoc.destroy();
+  }
+}
+
+export class RoomManager {
+  constructor({ persistence, broker, idleMs, maxPayloadBytes } = {}) {
+    this.persistence = persistence;
+    this.broker = broker;
+    this.idleMs = idleMs;
+    this.maxPayloadBytes = maxPayloadBytes;
+    this.rooms = new Map();
+  }
+
+  getRoom({ roomName, docId }) {
+    const existing = this.rooms.get(roomName);
+    if (existing && !existing.destroyed) return existing;
+
+    const room = new Room(roomName, {
+      docId,
+      persistence: this.persistence,
+      broker: this.broker,
+      idleMs: this.idleMs,
+      maxPayloadBytes: this.maxPayloadBytes,
+    });
+    this.rooms.set(roomName, room);
+    return room;
+  }
+
+  async closeAll() {
+    // copy all rooms in an array
+    const rooms = [...this.rooms.values()];
+
+    // clear the instance variable
+    this.rooms.clear();
+
+    // run a loop to destroy all rooms in parallel
+    await Promise.all(rooms.map((room) => room.destroy()));
+  }
+}
