@@ -205,8 +205,20 @@ export class Room {
 
     // if the message is a document update
     if (messageType === MSG_SYNC) {
-      if (!canEdit(socket.role)) {
-        socket.close(1008, "Read-only users cannot edit");
+      // Peek into the message to see if it is a document update message
+      // If it is a document update message, drop it silently. If it is a awareness message (contains cursor information), we will allow it to go through.
+      // This way, read-only users can still receive the document state and awareness updates, but they cannot make any changes to the document.
+      const peekDecoder = decoding.createDecoder(buffer);
+      peekDecoder.pos = decoder.pos;
+      const syncSubType = decoding.readVarUint(peekDecoder);
+
+      const isMutatingSubMessage =
+        syncSubType === syncProtocol.messageYjsSyncStep2 ||
+        syncSubType === syncProtocol.messageYjsUpdate;
+
+      if (isMutatingSubMessage && !canEdit(socket.role)) {
+        // Silently drop this ONE message. Connection stays open — the
+        // viewer keeps receiving broadcasts, they just can't push content.
         return;
       }
 

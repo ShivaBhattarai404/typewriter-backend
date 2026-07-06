@@ -46,7 +46,12 @@ export async function authorizeWebSocketConnection(request) {
     return { ok: false, statusCode: 400, body: "Missing docId" };
   }
 
-  const membership = await getMembership(docId, payload.sub);
+  let membership;
+  try {
+    membership = await getMembership(docId, payload.sub);
+  } catch (error) {
+    return { ok: false, statusCode: 500, body: "Internal server error" };
+  }
 
   if (!membership) {
     return { ok: false, statusCode: 403, body: "Forbidden" };
@@ -57,7 +62,7 @@ export async function authorizeWebSocketConnection(request) {
     user: {
       id: payload.sub,
       email: payload.email,
-      fullName: payload.fullName,
+      fullName: payload.username,
     },
     docId,
     role: membership.role,

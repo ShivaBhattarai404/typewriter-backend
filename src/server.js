@@ -1,12 +1,7 @@
 import express from "express";
 import http from "http";
-import cookieParser from "cookie-parser";
 import { WebSocketServer } from "ws";
 import { config } from "./config.js";
-import { authenticateHttpRequest } from "./auth/currentUser.js";
-import { authRouter } from "./routes/auth.js";
-import { getDocumentsRouter } from "./routes/documents.js";
-import { healthRouter } from "./routes/health.js";
 import { notFound, errorHandler } from "./middleware/error.js";
 import { authorizeWebSocketConnection } from "./collab/auth.js";
 
@@ -49,11 +44,8 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json({ limit: "1mb" }));
-app.use(cookieParser());
-app.use(authenticateHttpRequest);
-app.use(healthRouter);
-app.use("/auth", authRouter);
-app.use("/documents", getDocumentsRouter(rooms));
+app.use(express.urlencoded({ limit: "1mb", extended: true }));
+
 app.use(notFound);
 app.use(errorHandler);
 
