@@ -1,5 +1,5 @@
 import { verifyAccessToken } from "../auth/tokens.js";
-import { getMembership } from "../services/documents.js";
+import { getMembershipOrCreateAsOwner } from "../services/documents.js";
 
 function tokenFromRequest(request) {
   const url = new URL(
@@ -48,7 +48,7 @@ export async function authorizeWebSocketConnection(request) {
 
   let membership;
   try {
-    membership = await getMembership(docId, payload.sub);
+    membership = await getMembershipOrCreateAsOwner(docId, payload.sub);
   } catch (error) {
     return { ok: false, statusCode: 500, body: "Internal server error" };
   }

@@ -11,6 +11,38 @@ export async function getMembership(documentClientId, userId) {
   return result.rows[0] || null;
 }
 
+export async function getMembershipOrCreateAsOwner(documentClientId, userId) {
+  const existing = await getMembership(documentClientId, userId);
+  if (existing) return existing;
+
+  const docExists = await query(
+    `select 1 from documents where client_id = $1`,
+    [documentClientId],
+  );
+  if (docExists.rows[0]) {
+    return null; // document is real, this user just has no access to it
+  }
+
+  // title_updated_at = 0, deliberately — see the note on this below.
+  const newCreationResult = await query(
+    `insert into documents
+       (client_id, title, owner_id, deleted, title_updated_at, local_created_at)
+     values ($1, $2, $3, false, 0, $4)
+     on conflict (client_id) do nothing
+     returning id`,
+    [documentClientId, "Untitled Document", userId, Date.now()],
+  );
+
+  if (!newCreationResult.rows[0]) {
+    // if this is sending null means someone else created the document in the meantime,
+    // so we should check if the user has membership now
+    return getMembership(documentClientId, userId);
+  }
+
+  // if insertion went successfully, we should create a membership for the user as owner
+  return { role: "owner" };
+}
+
 export async function loadSnapshot(documentId) {
   const result = await query(
     `select state
