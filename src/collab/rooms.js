@@ -9,8 +9,14 @@ import {
   encodeAwarenessUpdate,
 } from "y-protocols/awareness.js";
 
+// message types for document content update
 const MSG_SYNC = 0;
+
+// message types for awareness update (cursor position, selection, etc.)
 const MSG_AWARENESS = 1;
+
+// message types for app-level events (document deleted, renamed, role changed, etc.)
+const MSG_APP_EVENT = 2;
 
 function writeSyncStep1(ydoc) {
   const encoder = encoding.createEncoder();
@@ -48,6 +54,14 @@ function writeAwarenessUpdate(awareness, clientIds) {
   return encoding.toUint8Array(encoder);
 }
 
+// create packet for app event (document deleted, renamed, role changed, etc.)
+function writeAppEvent(eventPayload) {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, MSG_APP_EVENT);
+  encoding.writeVarString(encoder, JSON.stringify(eventPayload));
+  return encoding.toUint8Array(encoder);
+}
+
 function mergeBuffer(message) {
   if (message instanceof Uint8Array) return message;
   if (ArrayBuffer.isView(message)) {
@@ -57,7 +71,6 @@ function mergeBuffer(message) {
       message.byteLength,
     );
   }
-  // if (message instanceof ArrayBuffer) return new Uint8Array(message);
   return new Uint8Array(message);
 }
 
@@ -75,6 +88,7 @@ export class Room {
       idleMs = 300000,
       maxPayloadBytes = 1048576,
     } = {},
+    onDestroyCallback = null,
   ) {
     this.name = name;
     this.docId = docId;
@@ -88,11 +102,10 @@ export class Room {
     this.destroyed = false;
     this.idleTimer = null;
     this.remoteUnsubscribe = null;
-
+    this.onDestroyCallback = onDestroyCallback;
     // set an event listener that fires whenever the ydoc is updated
     this.ydoc.on("update", (update, origin) => {
       if (this.destroyed) return;
-
       // if update is coming from persistence or redis, we don't need to save it again or broadcast it
       // very critical point: if we don't check for origin, then we will have an infinite loop of updates being sent back and forth between servers
       if (origin === "persistence" || origin === "redis") return;
@@ -150,24 +163,28 @@ export class Room {
         // handler method, which decides what to do when a message is received
         // the message is a Yjs update, coming from another socket server (another user editing the same document)
         (payload) => {
-          // if there is no payload, then ignore it
           if (!payload) return;
-          // if the payload is not a Yjs update, ignore it
-          if (payload.type !== "y-update") return;
-          // if the payload is not for this room, then ignore it
           if (payload.roomName !== this.name) return;
 
-          try {
-            const update = new Uint8Array(
-              Buffer.from(payload.update, "base64"),
-            );
-            Y.applyUpdate(this.ydoc, update, "redis");
-          } catch (error) {
-            console.error(
-              `failed to apply redis update for ${this.name}:`,
-              error,
-            );
+          if (payload.type === "y-update") {
+            try {
+              const update = new Uint8Array(
+                Buffer.from(payload.update, "base64"),
+              );
+              Y.applyUpdate(this.ydoc, update, "redis");
+            } catch (error) {
+              console.error(
+                `failed to apply redis update for ${this.name}:`,
+                error,
+              );
+            }
+            return;
           }
+
+          // "y-snapshot-restore" | "document-deleted" | "document-renamed" | "role-changed" —
+          // pure notifications from the REST layer. Never touches ydoc;
+          // just relayed as-is to every socket currently in this room.
+          this.broadcastAppEvent(payload);
         },
       );
     }
@@ -205,9 +222,16 @@ export class Room {
 
     // if the message is a document update
     if (messageType === MSG_SYNC) {
-      // Peek into the message to see if it is a document update message
-      // If it is a document update message, drop it silently. If it is a awareness message (contains cursor information), we will allow it to go through.
-      // This way, read-only users can still receive the document state and awareness updates, but they cannot make any changes to the document.
+      // MSG_SYNC wraps THREE distinct sub-messages: syncStep1 (a pure read
+      // request — "what's your state?"), syncStep2 (client pushing what it
+      // had that the server didn't), and update (a live edit). Only the
+      // latter two ever mutate the doc. Blocking on the outer MSG_SYNC type
+      // alone — as before — meant a viewer's very first handshake message
+      // got treated as an edit attempt and closed the whole socket.
+      //
+      // Peek the sub-type on a throwaway decoder at the same position,
+      // WITHOUT consuming the real `decoder` — readSyncMessage below still
+      // needs to read from the start of the sub-message itself.
       const peekDecoder = decoding.createDecoder(buffer);
       peekDecoder.pos = decoder.pos;
       const syncSubType = decoding.readVarUint(peekDecoder);
@@ -243,14 +267,77 @@ export class Room {
       return;
     }
 
-    // if the message type is neither doc update nor awareness update then close the socket with an error code and message
+    // MSG_APP_EVENT is server -> client only (delete/rename/role-change
+    // notifications originating from REST). A client should never send one;
+    // if it does, drop it silently rather than treating it as valid input.
+    if (messageType === MSG_APP_EVENT) return;
+
+    // if the message type is neither doc update, awareness, nor a known
+    // server-originated event, then close the socket with an error
     socket.close(1003, "Unsupported message type");
+  }
+
+  // broadcast an app-level event to all sockets in this room
+  // (document deleted, renamed, role changed, etc.)
+  async broadcastAppEvent(eventPayload) {
+    if (this.destroyed) return;
+    const { roomName, ...eventPayloadWithoutRoomName } = eventPayload;
+
+    if (eventPayloadWithoutRoomName.type === "y-snapshot-restore") {
+      const snapshotId = eventPayloadWithoutRoomName.snapshotId;
+      try {
+        await this.persistence.restoreSnapshot(
+          this.ydoc,
+          this.docId,
+          snapshotId,
+        );
+      } catch (error) {
+        console.log("error restoring snapshot", error);
+      }
+    }
+    // if role has been changed, update the role of that user's socket in this room (if they are connected)
+    if (eventPayloadWithoutRoomName.type === "y-role-changed") {
+      for (const socket of this.sockets) {
+        if (socket.user?.id === eventPayloadWithoutRoomName.userId) {
+          socket.role = eventPayloadWithoutRoomName.role;
+        }
+      }
+    }
+
+    // send the event to all sockets, to react to it own their side
+    const payload = writeAppEvent(eventPayloadWithoutRoomName);
+    for (const socket of this.sockets) {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(payload);
+      }
+    }
+
+    // now once the event has been sent to all sockets, we can take action on the server side
+    // close all sockets in this room
+    if (eventPayloadWithoutRoomName.type === "y-document-deleted") {
+      this.closeAllSockets("Document deleted");
+    }
+
+    // close only the socket of the user whose access has been revoked
+    if (eventPayloadWithoutRoomName.type === "y-access-revoked") {
+      for (const socket of this.sockets) {
+        if (socket.user?.id === eventPayloadWithoutRoomName.userId) {
+          socket.close(1008, "Access revoked");
+        }
+      }
+    }
   }
 
   removeSocket(socket) {
     this.sockets.delete(socket);
     if (this.sockets.size === 0) {
       this.scheduleDestroy();
+    }
+  }
+
+  closeAllSockets(message = "Room closed") {
+    for (const socket of this.sockets) {
+      socket.close(1008, message);
     }
   }
 
@@ -279,6 +366,9 @@ export class Room {
 
     this.awareness.destroy();
     this.ydoc.destroy();
+    if (this.onDestroyCallback) {
+      this.onDestroyCallback();
+    }
   }
 }
 
@@ -295,13 +385,19 @@ export class RoomManager {
     const existing = this.rooms.get(roomName);
     if (existing && !existing.destroyed) return existing;
 
-    const room = new Room(roomName, {
-      docId,
-      persistence: this.persistence,
-      broker: this.broker,
-      idleMs: this.idleMs,
-      maxPayloadBytes: this.maxPayloadBytes,
-    });
+    const room = new Room(
+      roomName,
+      {
+        docId,
+        persistence: this.persistence,
+        broker: this.broker,
+        idleMs: this.idleMs,
+        maxPayloadBytes: this.maxPayloadBytes,
+      },
+      () => {
+        this.rooms.delete(roomName);
+      },
+    );
     this.rooms.set(roomName, room);
     return room;
   }

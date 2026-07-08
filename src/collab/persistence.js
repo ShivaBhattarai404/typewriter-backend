@@ -1,5 +1,9 @@
 import * as Y from "yjs";
-import { loadSnapshot, saveSnapshot } from "../services/documents.js";
+import {
+  loadSnapshot,
+  restoreSnapshotInDB,
+  saveSnapshot,
+} from "../services/documents.js";
 
 export class PostgresSnapshotPersistence {
   constructor({ saveDebounceMs = 1000 } = {}) {
@@ -41,6 +45,25 @@ export class PostgresSnapshotPersistence {
   async flush(docId, ydoc, createdBy = null) {
     const update = Y.encodeStateAsUpdate(ydoc);
     await saveSnapshot(docId, Buffer.from(update), createdBy);
+  }
+
+  async restoreSnapshot(yDoc, docId, snapshotId) {
+    const snapshotRestoredDocument = await restoreSnapshotInDB(
+      docId,
+      snapshotId,
+    );
+    if (!snapshotRestoredDocument) {
+      throw new Error(
+        `Snapshot with ID ${snapshotId} not found for document ${docId}`,
+      );
+    }
+
+    const textContent = snapshotRestoredDocument.text_content;
+    yDoc.transact(() => {
+      const yText = yDoc.getText("content");
+      yText.delete(0, yText.length);
+      yText.insert(0, textContent);
+    });
   }
 
   clear(docId) {
